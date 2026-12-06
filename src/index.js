@@ -1,6 +1,8 @@
-// Made by Ayliee, All rights are reserved to AeroX Development
+// Render Web Service entry point for MC AFK Bot.
+// Original bot logic and commands are retained; this adds an HTTP health server.
 
 import 'dotenv/config';
+import { createServer } from 'node:http';
 import { Client, GatewayIntentBits, Partials } from 'discord.js';
 import {
   msg,
@@ -11,16 +13,66 @@ import {
 } from './ui.js';
 import { BotManager } from './BotManager.js';
 
-// ─── Startup validation ────────────────────────────────────────────────────────
+// ─── Configuration ────────────────────────────────────────────────────────────
 
-if (!process.env.DISCORD_TOKEN) {
-  console.error('[ERROR] DISCORD_TOKEN is not set. Add it to your .env file or Pterodactyl startup variables.');
+const DISCORD_TOKEN = process.env.DISCORD_TOKEN?.trim();
+const GUILD_ID = process.env.GUILD_ID?.trim() || null;
+const PORT = Number.parseInt(process.env.PORT || '10000', 10);
+
+if (!DISCORD_TOKEN) {
+  console.error('[ERROR] DISCORD_TOKEN is not set. Add it in Render → Environment.');
   process.exit(1);
 }
 
-const GUILD_ID = process.env.GUILD_ID?.trim() || null;
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  console.error(`[ERROR] Invalid PORT value: ${process.env.PORT}`);
+  process.exit(1);
+}
 
-// ─── Client ───────────────────────────────────────────────────────────────────
+// ─── HTTP server (required by Render Web Services) ─────────────────────────────
+// Render routes web traffic to PORT, so bind to 0.0.0.0 (not localhost).
+
+const httpServer = createServer((req, res) => {
+  const method = req.method || 'GET';
+  const pathname = (req.url || '/').split('?')[0];
+
+  const respond = (statusCode, contentType, body) => {
+    res.writeHead(statusCode, {
+      'Content-Type': contentType,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(method === 'HEAD' ? undefined : body);
+  };
+
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    return respond(405, 'text/plain; charset=utf-8', 'Method Not Allowed');
+  }
+
+  if (pathname === '/' || pathname === '/health' || pathname === '/healthz') {
+    const payload = {
+      status: 'ok',
+      service: 'MC AFK Bot',
+      discordReady: client.isReady(),
+      activeMinecraftBots: botManager.bots.size,
+    };
+    return respond(200, 'application/json; charset=utf-8', JSON.stringify(payload));
+  }
+
+  return respond(404, 'text/plain; charset=utf-8', 'Not Found');
+});
+
+httpServer.on('error', (error) => {
+  console.error('[HTTP] Server error:', error);
+  shutdown('HTTP_SERVER_ERROR', 1);
+});
+
+httpServer.listen(PORT, '0.0.0.0', () => {
+  console.log(`[HTTP] Health server listening on 0.0.0.0:${PORT}`);
+});
+
+// ─── Discord client ───────────────────────────────────────────────────────────
 
 const client = new Client({
   intents: [
@@ -33,140 +85,123 @@ const client = new Client({
 
 const botManager = new BotManager();
 
+client.on('error', (error) => {
+  console.error('[Discord] Client error:', error);
+});
 
-client.on('clientReady', () => {
+client.once('clientReady', () => {
   if (GUILD_ID) {
-    console.log(`Discord bot logged in as ${client.user.tag} — restricted to guild ${GUILD_ID}`);
+    console.log(`[Discord] Logged in as ${client.user.tag}; restricted to guild ${GUILD_ID}`);
   } else {
-    console.log(`Discord bot logged in as ${client.user.tag} — active in all servers`);
+    console.log(`[Discord] Logged in as ${client.user.tag}; active in all servers`);
   }
 });
 
-// ─── Help ─────────────────────────────────────────────────────────────────────
+// ─── Help ──────────────────────────────────────────────────────────────────────
 
 const COMMANDS = [
-  { usage: '!join <ip[:port]> [username]',  desc: 'Join a cracked server.' },
-  { usage: '!premjoin <ip[:port]>',         desc: 'Join an online-mode server via Microsoft account.' },
-  { usage: '!leave <ip> <username>',        desc: 'Disconnect a bot.' },
+  { usage: '!join <ip[:port]> [username]', desc: 'Join a cracked server.' },
+  { usage: '!premjoin <ip[:port]>', desc: 'Join an online-mode server via Microsoft account.' },
+  { usage: '!leave <ip> <username>', desc: 'Disconnect a bot.' },
   { usage: '!say <ip> <username> <message>', desc: 'Send a chat message in-game.' },
-  { usage: '!bots',                         desc: 'List all active bots.' },
-  { usage: '!jump <ip> <username>',         desc: 'Force a bot to jump.' },
-  { usage: '!help',                         desc: 'Show this reference.' },
+  { usage: '!bots', desc: 'List all active bots.' },
+  { usage: '!jump <ip> <username>', desc: 'Force a bot to jump.' },
+  { usage: '!help', desc: 'Show this reference.' },
 ];
 
 function buildHelp() {
-  const c = new ContainerBuilder();
+  const container = new ContainerBuilder();
 
-  c.addTextDisplayComponents(text('## MC AFK Bot Commands'));
-  c.addSeparatorComponents(thinDivider());
+  container.addTextDisplayComponents(text('## MC AFK Bot Commands'));
+  container.addSeparatorComponents(thinDivider());
 
   const commandLines = COMMANDS
-    .map((cmd) => `\`${cmd.usage}\` **- ${cmd.desc}**`)
+    .map((command) => `\`${command.usage}\` **- ${command.desc}**`)
     .join('\n');
 
-  c.addTextDisplayComponents(
+  container.addTextDisplayComponents(
     text(
       '**Send Minecraft AFK bots to any server and control them from Discord.**\n' +
-      '\n' +
-      '**Main Commands:**\n' +
-      commandLines
-    )
+      '\n**Main Commands:**\n' + commandLines,
+    ),
   );
 
-  c.addSeparatorComponents(thinDivider());
-
-  c.addTextDisplayComponents(
-    text('**Made by:** Ayliee  ·  AeroX Development')
+  container.addSeparatorComponents(thinDivider());
+  container.addTextDisplayComponents(text('**Made by:** Ayliee · AeroX Development'));
+  container.addSeparatorComponents(thinDivider());
+  container.addTextDisplayComponents(
+    text('-# Bots auto-jump every 5s and rotate view every 30s to prevent AFK kicks.'),
   );
 
-  c.addSeparatorComponents(thinDivider());
-
-  c.addTextDisplayComponents(
-    text('-# Bots auto-jump every 5s and rotate view every 30s to prevent AFK kicks.')
-  );
-
-  return { components: [c], flags: MessageFlags.IsComponentsV2 };
+  return { components: [container], flags: MessageFlags.IsComponentsV2 };
 }
 
-// ─── Per-user command rate limiting ───────────────────────────────────────────
-// FIX: No rate limiting existed — any user could spam commands to spawn bots.
-// Simple cooldown map: userId → timestamp of last command.
+// ─── Per-user command rate limiting ────────────────────────────────────────────
 
-const COOLDOWN_MS = 3_000; // 3 seconds between commands per user
+const COOLDOWN_MS = 3_000;
 const cooldowns = new Map();
 
 function isRateLimited(userId) {
-  const last = cooldowns.get(userId);
+  const lastCommandAt = cooldowns.get(userId);
   const now = Date.now();
-  if (last && now - last < COOLDOWN_MS) return true;
+  if (lastCommandAt && now - lastCommandAt < COOLDOWN_MS) return true;
   cooldowns.set(userId, now);
   return false;
 }
 
-// ─── Username validation ───────────────────────────────────────────────────────
-// FIX: No validation on cracked usernames — Minecraft usernames must be
-// 3-16 chars, alphanumeric + underscores only. Invalid names cause mineflayer
-// to fail silently or produce confusing errors.
+// ─── Minecraft username validation ─────────────────────────────────────────────
 
 const MC_USERNAME_RE = /^[a-zA-Z0-9_]{3,16}$/;
 
-function isValidUsername(name) {
-  return MC_USERNAME_RE.test(name);
+function isValidUsername(username) {
+  return MC_USERNAME_RE.test(username);
 }
 
-// ─── Commands ─────────────────────────────────────────────────────────────────
+// ─── Discord commands ──────────────────────────────────────────────────────────
 
 client.on('messageCreate', async (message) => {
-  // Ignore bots, DMs, empty messages, and messages outside the configured guild
   if (message.author.bot) return;
-  if (!message.guild) return;
-  if (!message.content) return;
+  if (!message.guild || !message.content) return;
   if (GUILD_ID && message.guild.id !== GUILD_ID) return;
 
   const args = message.content.trim().split(/\s+/);
   const command = args[0].toLowerCase();
-
-  // Only process known commands before rate-limit check to avoid wasting the
-  // cooldown slot on unrelated messages
   const knownCommands = ['!help', '!join', '!premjoin', '!leave', '!say', '!bots', '!jump'];
   if (!knownCommands.includes(command)) return;
 
-  // FIX: Rate limit check — applied after command recognition
   if (isRateLimited(message.author.id)) {
     return message.reply(msg('-# Please wait a moment before sending another command.'));
   }
 
-  // !help
   if (command === '!help') {
     return message.reply(buildHelp());
   }
 
-  // !join <ip[:port]> [username]  —  cracked / offline-mode server
   if (command === '!join') {
     if (!args[1]) return message.reply(msg('usage: `!join <ip[:port]> [username]`'));
     const [host, rawPort] = args[1].split(':');
-    const port = parseInt(rawPort) || 25565;
+    const port = Number.parseInt(rawPort, 10) || 25565;
     const username = args[2] || `AFK_${Math.floor(Math.random() * 9999)}`;
 
-    // FIX: Validate username before attempting to connect
-    if (!isValidUsername(username)) {
-      return message.reply(msg(`invalid username **${username}**\n-# Must be 3-16 characters, letters/numbers/underscores only.`));
+    if (!host || !isValidUsername(username)) {
+      return message.reply(
+        msg('Invalid host or username. Username must be 3–16 letters, numbers, or underscores.'),
+      );
     }
 
     botManager.joinCracked({ host, port, username }, message.channel);
     return;
   }
 
-  // !premjoin <ip[:port]>  —  online-mode server via Microsoft account
   if (command === '!premjoin') {
     if (!args[1]) return message.reply(msg('usage: `!premjoin <ip[:port]>`'));
     const [host, rawPort] = args[1].split(':');
-    const port = parseInt(rawPort) || 25565;
+    const port = Number.parseInt(rawPort, 10) || 25565;
+    if (!host) return message.reply(msg('Please provide a valid server address.'));
     botManager.joinPremium(message.author.id, { host, port }, message.channel);
     return;
   }
 
-  // !leave <ip> <username>
   if (command === '!leave') {
     if (!args[1] || !args[2]) return message.reply(msg('usage: `!leave <ip> <username>`'));
     const [host] = args[1].split(':');
@@ -174,9 +209,6 @@ client.on('messageCreate', async (message) => {
     return;
   }
 
-  // FIX: !say now requires <ip> so BotManager can find the correct bot when
-  // the same username exists on multiple servers.
-  // New usage: !say <ip> <username> <message...>
   if (command === '!say') {
     if (!args[1] || !args[2] || !args[3]) {
       return message.reply(msg('usage: `!say <ip> <username> <message>`'));
@@ -188,18 +220,61 @@ client.on('messageCreate', async (message) => {
     return;
   }
 
-  // !bots
   if (command === '!bots') {
     return message.reply(botManager.getStatus());
   }
 
-  // !jump <ip> <username>
   if (command === '!jump') {
     if (!args[1] || !args[2]) return message.reply(msg('usage: `!jump <ip> <username>`'));
     const [host] = args[1].split(':');
     botManager.jump(args[2], host, message.channel);
-    return;
   }
 });
 
-client.login(process.env.DISCORD_TOKEN);
+// ─── Graceful shutdown ────────────────────────────────────────────────────────
+
+let isShuttingDown = false;
+
+function shutdown(signal, exitCode = 0) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`[Shutdown] ${signal}; closing Minecraft and Discord connections...`);
+
+  for (const minecraftBot of botManager.bots.values()) {
+    try {
+      minecraftBot.stop();
+    } catch (error) {
+      console.error('[Shutdown] Could not stop a Minecraft bot:', error);
+    }
+  }
+  botManager.bots.clear();
+
+  try {
+    client.destroy();
+  } catch (error) {
+    console.error('[Shutdown] Could not close Discord client:', error);
+  }
+
+  const finish = () => {
+    process.exitCode = exitCode;
+  };
+
+  if (httpServer.listening) {
+    httpServer.close(finish);
+  } else {
+    finish();
+  }
+
+  const forceExitTimer = setTimeout(() => process.exit(exitCode || 1), 10_000);
+  forceExitTimer.unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
+// Start Discord after the HTTP port is open so Render can detect the web server
+// even while the Discord Gateway connection is being established.
+client.login(DISCORD_TOKEN).catch((error) => {
+  console.error('[Discord] Login failed:', error?.message || error);
+  shutdown('DISCORD_LOGIN_FAILED', 1);
+});
